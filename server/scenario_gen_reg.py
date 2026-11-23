@@ -19,6 +19,11 @@ scenario_generator_registry = {
         packaged_scenario_factory,
         {'filename': "Ordan_Basin/game/race_for_the_ordan_basin.scn"},
     ),
+    # Experiment variant: identical to ordan-basin except maxPhases 72 (36 turns per side, published: 36 / 18).
+    "ordan-basin-72p" : (
+        packaged_scenario_factory,
+        {'filename': "Ordan_Basin/game/race_for_the_ordan_basin_72p.scn"},
+    ),
     "clear-inf-6" : (scenario.clear_square_factory, {'size':6, 'min_units':2, 'max_units':4}),
     "clear-inf-5" : (scenario.clear_square_factory, {'size':5, 'min_units':2, 'max_units':4}),
     "city-inf-5" : (scenario.clear_square_factory, {'size':5, 'min_units':2, 'max_units':4, 'num_cities':1}),

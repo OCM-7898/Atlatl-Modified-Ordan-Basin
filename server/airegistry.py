@@ -9,6 +9,8 @@ import ai.dijkstra_demo
 import ai.mcts
 import ai.gym_ai_surrogate
 import ai.multigym_ai
+import ai.multigym_unit_ai
+import ai.unit_rl_opponent
 import ai.pass_agg
 import ai.pass_agg_fp
 import ai.pass_agg_fog
@@ -70,6 +72,8 @@ ai_registry = {
               "gym16" : (ai.gym_ai_surrogate.AI16, {}),
               "gym18" : (ai.gym_ai_surrogate.AI18, {}),
               "multigym": (ai.multigym_ai.AI, {"mode":"training"}),
+              "multigym-unit": (ai.multigym_unit_ai.AI, {"mode":"training"}),   # pass/agg per named unit, live board
+              "unit-rl": (ai.unit_rl_opponent.AI, {}),   # a trained per-unit posture model as the opponent (sbl3/h2h_eval.py)
               "multi-ai-rl": (ai.multigym_ai.AI, {"mode":"production", "dqn":True}),
               "multi-ai-rl-ppo": (ai.multigym_ai.AI, {"mode":"production", "dqn":False}),
               "burt-reynolds-lab2" : (ai.burt_reynolds_lab2.AI, {}),

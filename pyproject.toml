@@ -5,6 +5,7 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "coloredlogs>=15.0.1",
     "hexagdly>=2.0.2",
     "numpy>=2.4.6",
     "psutil>=7.2.2",
@@ -15,5 +16,6 @@ dependencies = [
     "torchaudio>=2.11.0",
     "torchvision>=0.27.0",
     "tqdm>=4.68.3",
+    "wandb>=0.30.0",
     "websockets>=16.0",
 ]

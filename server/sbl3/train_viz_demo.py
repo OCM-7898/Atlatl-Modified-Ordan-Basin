@@ -8,6 +8,10 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 os.chdir(SERVER_DIR)
 
+MODELS_DIR = SERVER_DIR.parent / "models"
+LOG_DIR = MODELS_DIR / "logs" / "4_hexcnn_ppo"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+
 from stable_baselines3 import PPO
 from stable_baselines3.common.evaluation import evaluate_policy
 from stable_baselines3.common.policies import ActorCriticCnnPolicy
@@ -19,6 +23,8 @@ import gymnasium as gym
 import torch as th
 from torch import nn as nn
 import gym_interface
+import server
+from ai.gym_ai_surrogate import RawRewArt
 
 import numpy as np
 import random
@@ -121,17 +127,20 @@ class MyCNN(BaseFeaturesExtractor):
 # This is an example of how to connect to the standard Gym environments
 # env = gym.make('CartPole-v1')
 
-env = gym_interface.GymEnvironment(role="blue", versusAI="shootback", scenario="column-6x6-2v1.scn", saveReplay=False, actions19=False, ai="gym12", verbose=False)
+env = gym_interface.GymEnvironment(role="blue", versusAI="pass-agg", scenario="city-inf-5", saveReplay=False, actions19=False, ai="gym12", verbose=False, scenarioSeed=4025, scenarioCycle=0)
+# Raw score delta as reward; see train_cnn_sbl3.py for why
+server.getGymAI().rewart_class = RawRewArt
 
 policy_kwargs = { "features_extractor_class" : MyCNN }
 policy = ActorCriticCnnPolicy
 model = PPO(policy, env, clip_range=0.1, policy_kwargs=policy_kwargs, verbose=1)
 # Evaluation is apparently done deterministically (max probability action only)
 #model.learn(total_timesteps=4000000, log_interval=1000, eval_env=env, eval_freq=50000, n_eval_episodes=1000, eval_log_path="cjds_logs") 
-eval_callback = EvalCallback(env, log_path="cjds_logs", eval_freq=50000, n_eval_episodes=1000, deterministic=True, render=False)
-model.learn(total_timesteps=400, log_interval=1000, callback=eval_callback)
+eval_callback = EvalCallback(env, best_model_save_path=str(LOG_DIR), log_path=str(LOG_DIR),
+                             eval_freq=25000, n_eval_episodes=20, deterministic=True, render=False)
+model.learn(total_timesteps=500000, log_interval=100, callback=eval_callback)
 
-model.save("ppo_save")
+model.save(str(MODELS_DIR / "4_hexcnn_ppo"))
 
 print(f'eval results: {evaluate_policy(model, model.get_env(), n_eval_episodes=10)}')
 

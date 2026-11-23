@@ -38,25 +38,27 @@ class Args:
         self.redSearch = False
         
 class GymEnvironment(gym.Env):
-    def __init__(self, role="blue", subAIs=["pass","agg"],versusAI="passive", versusNeuralNet=None, scenario="2v1-5x5.scn", saveReplay=False, actions19=True, openSocket=False, verbose=False, scenarioSeed=None, scenarioCycle=0):
+    def __init__(self, role="blue", subAIs=["pass","agg"],versusAI="passive", versusNeuralNet=None, scenario="2v1-5x5.scn", saveReplay=False, actions19=True, openSocket=False, verbose=False, scenarioSeed=None, scenarioCycle=0, gymAI="multigym"):
         # ai should be one of: "gym", "gymx2", "gym12", "gym13", "gym14"
+        # gymAI: "multigym" (the agent picks which script makes the next action) or "multigym-unit"
+        #   (the agent picks pass/agg for one named unit at a time; see ai/multigym_unit_ai.py)
         self.role = role
         if role=="red":
-            redAI = "multigym"
+            redAI = gymAI
             redNeuralNet = None
             blueAI = versusAI
             blueNeuralNet = versusNeuralNet
         else:
             redAI = versusAI
             redNeuralNet = versusNeuralNet
-            blueAI = "multigym"
+            blueAI = gymAI
             blueNeuralNet = None
         self.args = Args(blueAI=blueAI, redAI=redAI, blueNeuralNet=blueNeuralNet, redNeuralNet=redNeuralNet, blueSubAIs=subAIs, redSubAIs=subAIs, scenario=scenario, v=verbose, openSocket=openSocket, scenarioSeed=scenarioSeed, scenarioCycle=scenarioCycle)
         server.init(self.args)
         map_dim = server.mapDimensionBackdoor()
         dim = (map_dim['height'], map_dim['width']) # Must be set to agree with scenario.
         self.action_space = gym.spaces.Discrete(len(subAIs)) 
-        nFeatures = 17 # Must match num layers in returned values from observation.py:observation()
+        nFeatures = 18 if gymAI == "multigym-unit" else 17 # Must match num layers in returned values from observation.py:observation()
         self.observation_space = gym.spaces.Box(low=0.0, high=1.0, shape=(nFeatures, dim[0], dim[1]), dtype=np.float32)
         self.metadata = {'render.modes': ['human']}
         self.reward_range = (-np.inf, np.inf)

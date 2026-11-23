@@ -7,6 +7,10 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 os.chdir(SERVER_DIR)
 
+MODELS_DIR = SERVER_DIR.parent / "models"
+LOG_DIR = MODELS_DIR / "logs" / "3_multigym_dqn"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+
 from stable_baselines3 import PPO, DQN
 from stable_baselines3.common.evaluation import evaluate_policy
 from stable_baselines3.common.policies import ActorCriticCnnPolicy
@@ -20,6 +24,8 @@ import gymnasium as gym
 import torch as th
 from torch import nn as nn
 import multigym
+import server
+from ai.gym_ai_surrogate import RawRewArt
 
 import numpy as np
 import random
@@ -83,6 +89,8 @@ class MyCNN(BaseFeaturesExtractor):
 # th.manual_seed(seed)
 
 env = multigym.GymEnvironment(role="blue", subAIs=["pass","agg"], versusAI="pass-agg", versusNeuralNet=None, scenario="city-inf-5", saveReplay=False, actions19=False, verbose=False, scenarioSeed=4025, scenarioCycle=0)
+# Raw score delta as reward; multigym_ai has the same BoronRewArt default as gym_ai_surrogate
+server.getGymAI().rewart_class = RawRewArt
 
 # For PPO
 # policy_kwargs = { "features_extractor_class" : MyCNN, "normalize_images" : False } # net_arch is None
@@ -102,13 +110,13 @@ model = DQN(policy, env, policy_kwargs=policy_kwargs, verbose=1)
 
 eval_env = env
 # n_eval_episodes should be as large as you can stand for scenarioCycle of 0, and at least the cycle length otherwise
-eval_callback = EvalCallback(eval_env, best_model_save_path="./multigym_logs/",
-                             log_path="./multigym_logs/", eval_freq=100, n_eval_episodes=10,
+eval_callback = EvalCallback(eval_env, best_model_save_path=str(LOG_DIR),
+                             log_path=str(LOG_DIR), eval_freq=10000, n_eval_episodes=20,
                              deterministic=True, render=False)
 model.set_env(env)
-model.learn(total_timesteps=3000, callback=eval_callback) 
+model.learn(total_timesteps=200000, callback=eval_callback)
 
-model.save("model_save")
+model.save(str(MODELS_DIR / "3_multigym_dqn"))
 
 # "deterministic" means using the maximum probability action always, as opposed to sampling from the distribution
 print(f'eval results: {evaluate_policy(model, model.get_env(), n_eval_episodes=10, deterministic=False)}')

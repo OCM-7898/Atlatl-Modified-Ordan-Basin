@@ -7,8 +7,9 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 os.chdir(SERVER_DIR)
 
-# import sys
-# sys.path.append("..")
+MODELS_DIR = SERVER_DIR.parent / "models"
+LOG_DIR = MODELS_DIR / "logs" / "1_cnn_dqn"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 from stable_baselines3 import PPO, DQN
 from stable_baselines3.common.evaluation import evaluate_policy
@@ -23,6 +24,8 @@ import gymnasium as gym
 import torch as th
 from torch import nn as nn
 import gym_interface
+import server
+from ai.gym_ai_surrogate import RawRewArt
 
 import hexagdly
 
@@ -82,7 +85,11 @@ class MyCNN(BaseFeaturesExtractor):
 # np.random.seed(seed)
 # th.manual_seed(seed)
 
-env = gym_interface.GymEnvironment(role="blue", versusAI="pass-agg", versusNeuralNet=None, scenario="city-inf-5", saveReplay=False, actions19=False, ai="gym18", verbose=False, scenarioSeed=4025, scenarioCycle=1)
+# scenarioCycle=0: a fresh random map every episode (1 would replay the same map forever)
+env = gym_interface.GymEnvironment(role="blue", versusAI="pass-agg", versusNeuralNet=None, scenario="city-inf-5", saveReplay=False, actions19=False, ai="gym18", verbose=False, scenarioSeed=4025, scenarioCycle=0)
+# Raw score delta as reward. The default BoronRewArt clips losses to 0 and adds a flat +25 at
+# terminal, which makes "do nothing" the optimum. Takes effect from the first reset() onward.
+server.getGymAI().rewart_class = RawRewArt
 
 policy_kwargs = { "features_extractor_class" : MyCNN, "normalize_images" : False }
 #policy = ActorCriticCnnPolicy # for PPO
@@ -96,15 +103,15 @@ model = DQN(policy, env, policy_kwargs=policy_kwargs, verbose=1)
 #model = PPO.load("ppo_save.zip")  
 
 eval_env = env
-eval_callback = EvalCallback(eval_env, best_model_save_path="./cnn_sbl3_logs/",
-                             log_path="./cnn_sbl3_logs/", eval_freq=10000, n_eval_episodes=3,
+eval_callback = EvalCallback(eval_env, best_model_save_path=str(LOG_DIR),
+                             log_path=str(LOG_DIR), eval_freq=25000, n_eval_episodes=20,
                              deterministic=True, render=False)
 
 model.set_env(env)
 # n_eval_episodes should be as large as you can stand for scenarioCycle of 0, and at least the cycle length otherwise
-model.learn(total_timesteps=1000, callback=eval_callback) 
+model.learn(total_timesteps=500000, callback=eval_callback)
 
-model.save("model_save")
+model.save(str(MODELS_DIR / "1_cnn_dqn"))
 
 # "deterministic" means using the maximum probability action always, as opposed to sampling from the distribution
 print(f'eval results: {evaluate_policy(model, model.get_env(), n_eval_episodes=10, deterministic=False)}')

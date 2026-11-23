@@ -47,6 +47,12 @@ class BoronRewArt:
             raw_reward += self.terminal_bonus
         return raw_reward * current_strength / self.original_strength
 
+class RawRewArt:
+    def __init__(self, own_faction=None):
+        self.sign = -1.0 if own_faction == "red" else 1.0
+    def engineeredReward(self, reward, unitData=None, is_terminal = False):
+        return self.sign * reward
+
 class AI:
     evenXOffsets18 = ((0,-1), (1,-1), (1,0), (0,1), (-1,0), (-1,-1),
                         (0,-2), (1,-2), (2,-1), (2,0), (2,1), (1,1), 

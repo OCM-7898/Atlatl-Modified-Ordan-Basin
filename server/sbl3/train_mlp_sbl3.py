@@ -7,9 +7,14 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 os.chdir(SERVER_DIR)
 
+MODELS_DIR = SERVER_DIR.parent / "models"
+LOG_DIR = MODELS_DIR / "logs" / "2_mlp_ppo"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+
 import gymnasium as gym
 
 from stable_baselines3 import PPO
+from stable_baselines3.common.callbacks import EvalCallback
 from stable_baselines3.common.evaluation import evaluate_policy
 from stable_baselines3.common.policies import ActorCriticPolicy
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
@@ -17,6 +22,8 @@ from stable_baselines3.common.utils import get_schedule_fn
 from stable_baselines3.common.preprocessing import is_image_space
 
 import gym_interface
+import server
+from ai.gym_ai_surrogate import RawRewArt
 import random
 
 import numpy
@@ -31,12 +38,18 @@ random.seed(seed)
 numpy.random.seed(seed)
 torch.manual_seed(seed)
 
-env = gym_interface.GymEnvironment(role="blue", versusAI="passive", scenario="atomic-city.scn", saveReplay=False, actions19=False, ai="gym", verbose=False)
+# Upstream default here is scenario="atomic-city.scn" vs passive; we use the
+# standardized comparison config shared by all five training scripts.
+env = gym_interface.GymEnvironment(role="blue", versusAI="pass-agg", scenario="city-inf-5", saveReplay=False, actions19=False, ai="gym", verbose=False, scenarioSeed=4025, scenarioCycle=0)
+# Raw score delta as reward; see train_cnn_sbl3.py for why
+server.getGymAI().rewart_class = RawRewArt
 
 model = PPO('MlpPolicy', env, verbose=1)
-model.learn(total_timesteps=4000, log_interval=100)
+eval_callback = EvalCallback(env, best_model_save_path=str(LOG_DIR), log_path=str(LOG_DIR),
+                             eval_freq=25000, n_eval_episodes=20, deterministic=True, render=False)
+model.learn(total_timesteps=500000, log_interval=100, callback=eval_callback)
 
-model.save("ppo_save")
+model.save(str(MODELS_DIR / "2_mlp_ppo"))
 
 print(f'eval results: {evaluate_policy(model, model.get_env(), n_eval_episodes=10)}')
 
