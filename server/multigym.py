@@ -40,8 +40,6 @@ class Args:
 class GymEnvironment(gym.Env):
     def __init__(self, role="blue", subAIs=["pass","agg"],versusAI="passive", versusNeuralNet=None, scenario="2v1-5x5.scn", saveReplay=False, actions19=True, openSocket=False, verbose=False, scenarioSeed=None, scenarioCycle=0, gymAI="multigym"):
         # ai should be one of: "gym", "gymx2", "gym12", "gym13", "gym14"
-        # gymAI: "multigym" (the agent picks which script makes the next action) or "multigym-unit"
-        #   (the agent picks pass/agg for one named unit at a time; see ai/multigym_unit_ai.py)
         self.role = role
         if role=="red":
             redAI = gymAI

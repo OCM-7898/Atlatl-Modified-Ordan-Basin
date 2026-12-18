@@ -1,20 +1,3 @@
-"""
-Record games played by trained models (from train_ordan.py) as replay files.
-
-  uv run --directory server python sbl3/record_replays.py                    # best model of the best run per action space
-  uv run --directory server python sbl3/record_replays.py --games 3 --models best_model final_model
-  uv run --directory server python sbl3/record_replays.py --runs dqn_2000k_b500k_gym18_a7_c64x7_s0 \
-        --models model_500k model_1000k model_1500k final_model           # how play changes during training
-
-For every game, writes to <out>/<run>/<model>_g<k>:
-  .js    the repo's replay format ("replayData = [...]"); copy it to browser/replay.js and open
-         http://localhost:8080/playback.html to watch it (no Python or model needed)
-  .json  the same game as plain JSON: run, model, seed, final score, and every message
-         (first the map and units, then one board observation after every action)
-Plus <out>/index.csv with one row per game.
-
-The opponent's random fire targets are seeded per game (--seed + k), so a game can be re-recorded identically.
-"""
 import argparse
 import json
 import os
@@ -25,7 +8,7 @@ from pathlib import Path
 SERVER_DIR = Path(__file__).resolve().parents[1]
 REPO_DIR = SERVER_DIR.parent
 sys.path.insert(0, str(SERVER_DIR))
-LAUNCH_DIR = Path.cwd()   # relative --root / --out are taken from here, not from server/
+LAUNCH_DIR = Path.cwd()
 os.chdir(SERVER_DIR)
 
 import numpy as np
@@ -33,7 +16,6 @@ import pandas as pd
 
 
 def pick_runs(root):
-    """Best run per action space, by best greedy-eval mean (matches best_model.zip)."""
     rows = []
     for cfg_path in root.glob("*/config.json"):
         cfg = json.loads(cfg_path.read_text())
@@ -53,27 +35,28 @@ def pick_runs(root):
 def make_env(cfg):
     import server
     from ai.gym_ai_surrogate import RawRewArt
-    role = cfg.get("role", "blue")   # side the agent was trained on
+    role = cfg.get("role", "blue")
     if cfg.get("behaviors"):
         import multigym
         env = multigym.GymEnvironment(role=role, subAIs=list(cfg["behaviors"]), versusAI=cfg["opponent"],
                                       scenario=cfg["scenario"], actions19=False,
-                                      gymAI="multigym-unit" if cfg.get("unit_postures") else "multigym")
+                                      gymAI="multigym-unit" if cfg.get("unit_postures") else
+                                      ("multigym-live" if cfg.get("live_obs") else "multigym"))
     else:
         import gym_interface
         env = gym_interface.GymEnvironment(role=role, versusAI=cfg["opponent"], scenario=cfg["scenario"],
                                            ai=cfg["obs"], actions19=(cfg["actions"] == 19))
     server.getGymAI().rewart_class = RawRewArt
-    if cfg.get("mask_actions"):   # same observation (mask channel) the model was trained on
+    if cfg.get("paper_reward") and not cfg.get("behaviors"):
+        from train_ordan import TurnInfoObs
+        env = TurnInfoObs(env)
+    if cfg.get("mask_actions"):
         from train_ordan import ActionMaskObs
         env = ActionMaskObs(env)
     return env
 
 
 class Recorder:
-    """Points the game server's replay log at a fresh file before each game.
-    The server writes the map/units on every new game and a board observation after every action."""
-
     def __init__(self, gs):
         self.gs, self.path = gs, None
 
@@ -88,7 +71,6 @@ class Recorder:
         f.write("]\n")
         f.close()
         text = self.path.read_text()
-        # each line is  '<json>',  -> parse back to a list of dicts
         msgs = [json.loads(line.strip().rstrip(",")[1:-1]) for line in text.splitlines()[1:-1] if line.strip()]
         return msgs
 
@@ -113,9 +95,9 @@ def main():
     print("runs:", runs, flush=True)
 
     import torch as th
-    th.set_num_threads(2)   # tiny per-step forward passes; more threads only fight over a shared node
+    th.set_num_threads(2)
     from stable_baselines3 import DQN, PPO
-    from train_ordan import DoubleDQN   # needed to load Double DQN models
+    from train_ordan import DoubleDQN
     loaders = {"dqn": DQN, "ddqn": DoubleDQN, "ppo": PPO}
 
     index = []
@@ -131,7 +113,6 @@ def main():
             recorder = Recorder(server.server)
             env_key = key
         elif key != env_key:
-            # The game server is a module-level singleton: one environment type per process.
             print(f"skip {run}: different env than {env_key}; run it in a separate call", flush=True)
             continue
         for mname in args.models:
@@ -153,7 +134,7 @@ def main():
                     obs, _, done, _, info = env.step(action)
                     steps += 1
                 msgs = recorder.stop()
-                score = float(info["score"])   # game score, always from Blue's point of view
+                score = float(info["score"])
                 role = cfg.get("role", "blue")
                 own_score = score if role == "blue" else -score
                 final = msgs[-1]["observation"]["status"] if msgs and msgs[-1].get("type") == "observation" else {}
@@ -175,9 +156,8 @@ def main():
                       f"steps {steps}  -> {stem}.js", flush=True)
 
     idx = out / "index.csv"
-    # final_score is Blue's view; own_score is the agent's own side (= -final_score for Red agents).
     table = pd.DataFrame(index)
-    if idx.exists():   # older rows may lack role / own_score columns
+    if idx.exists():
         old = pd.read_csv(idx)
         old["role"] = old.get("role", pd.Series("blue", index=old.index)).fillna("blue")
         old["own_score"] = old.get("own_score", old["final_score"]).fillna(old["final_score"])

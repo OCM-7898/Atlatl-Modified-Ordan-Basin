@@ -1,39 +1,3 @@
-"""
-Train DQN, Double DQN, or PPO with a hex CNN on an Atlatl scenario (default: ordan-basin).
-
-  uv run --directory server python sbl3/train_ordan.py --algo ppo --steps 500000
-  uv run --directory server python sbl3/train_ordan.py --algo ddqn --steps 1000000 --obs gym14 --actions 19
-
-Every run writes to models/<scenario>/<run_name>/:
-  config.json                 every setting used, plus host / GPU / timing
-  monitor/env<k>.monitor.csv  one row per TRAINING episode: r (reward = final score), l (length), t (seconds), score
-  eval.csv                    one row per EVALUATION: timesteps, wall_s, mean, std, min, max, mean_len, n
-  tb/                         tensorboard logs (loss, exploration rate, eval/mean_reward, ...)
-  best_model.zip              best eval mean so far
-  model_<N>k.zip              snapshots at the --save-at step counts
-  final_model.zip             model at the end of training
-  wandb/                      only with --wandb-project: live mirror of everything in tb/ on wandb.ai
-
-Design notes
-- Reward is RawRewArt: per-step change in game score, so episode reward == final game score.
-- --shaping potential trains on a shaped, rescaled reward instead (PotentialShaping below):
-      reward = (score change + gamma * V(next) - V(now)) / --reward-scale
-      V = --shape-city * city lead + --shape-strength * strength lead   (own side minus enemy)
-          - --shape-dist * sum of own units' distances to the nearest city not yet held (0 on a held city)
-  Potential-based shaping (Ng, Harada & Russell 1999) leaves the optimal policy unchanged; it credits a
-  captured city or a won exchange at the step it happens. Only the training envs are shaped: monitor
-  files and evaluations still record the raw game score, so runs stay comparable with unshaped ones.
-- Training envs always run in subprocesses (SubprocVecEnv). The Atlatl server keeps module-level
-  globals, so only ONE environment can live in a process. Subprocesses give each env its own copy
-  and leave the main process free to hold the evaluation env.
-- Double DQN is SB3's DQN with one change: the next action is chosen by the online network and
-  evaluated by the target network (van Hasselt et al., 2016). SB3's DQN uses the target network for both.
-- DQN and Double DQN log the gradient norm before clipping (train/grad_norm, grad_norm_max, clip_frac)
-  and the mean Q-value (train/q_mean).
-- --wake-steps N switches DQN / Double DQN to a wake/sleep schedule: play N steps with the network frozen
-  (wake), then N/4 gradient steps with no play against a frozen target net, then copy online -> target (sleep).
-  Same updates per transition and same target-update rate as the default when N = --target-update.
-"""
 import argparse
 import csv
 import json
@@ -66,10 +30,9 @@ from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 from stable_baselines3.dqn.policies import CnnPolicy as DQNCnnPolicy
 
-OBS_CHANNELS = {"gym": 3, "gym12": 12, "gym13": 13, "gym14": 14, "gym16": 16, "gym18": 18}
+OBS_CHANNELS = {"gym": 3, "gym12": 12, "gym13": 13, "gym14": 14, "gym16": 16, "gym18": 18, "gym18_fixed": 18}
 
 
-# ----------------------------------------------------------------------------- network
 class HexBlock(nn.Module):
     def __init__(self, in_ch, out_ch, residual):
         super().__init__()
@@ -84,9 +47,6 @@ class HexBlock(nn.Module):
 
 
 class HexCNN(BaseFeaturesExtractor):
-    """Stack of hex convolutions (each sees the 6 neighbours), then flatten and a linear layer.
-    Same shape as the repo's MyCNN, with width, depth, and residuals configurable."""
-
     def __init__(self, observation_space: gym.spaces.Box, features_dim=512, conv_channels=64,
                  conv_layers=7, residual=False):
         super().__init__(observation_space, features_dim)
@@ -105,11 +65,6 @@ class HexCNN(BaseFeaturesExtractor):
 
 
 class HexTransformer(BaseFeaturesExtractor):
-    """Transformer over hexes: every hex is one token (its observation channels + a learned position
-    embedding), so self-attention lets each hex see the whole map in one layer, where the CNN needs a
-    stack of neighbour-only convolutions. Ends like HexCNN (each hex projected to 64 features, flatten,
-    linear layer) so the Q-head still sees which hex holds what, with the same size of final layer."""
-
     def __init__(self, observation_space: gym.spaces.Box, features_dim=512, d_model=128, n_layers=4, n_heads=4,
                  out_per_hex=64):
         super().__init__(observation_space, features_dim)
@@ -124,42 +79,25 @@ class HexTransformer(BaseFeaturesExtractor):
         self.linear = nn.Sequential(nn.Flatten(), nn.Linear(h * w * out_per_hex, features_dim), nn.ReLU())
 
     def forward(self, obs):
-        x = obs.float().flatten(2).transpose(1, 2)   # (batch, channels, H, W) -> (batch, hexes, channels)
+        x = obs.float().flatten(2).transpose(1, 2)
         return self.linear(self.per_hex(self.norm(self.encoder(self.embed(x) + self.pos))))
 
 
-# ----------------------------------------------------------------------------- DQN / Double DQN
 class LoggedDQN(DQN):
-    """SB3 DQN.train(), plus gradient-norm logging and an optional wake/sleep schedule.
-
-    Logged per dump window (averaged over every gradient step since the last log write):
-      train/grad_norm       gradient norm BEFORE clipping
-      train/grad_norm_max   largest pre-clip norm in the window
-      train/clip_frac       fraction of gradient steps where the norm exceeded max_grad_norm (SB3: 10)
-      train/q_mean          mean Q-value of the sampled actions (drifting upward = divergence)
-
-    Wake/sleep (sync_target_after_train=True): train() is called once per wake phase and its
-    gradient steps form the sleep phase. The target network is frozen for the whole sleep and
-    copied from the online network at the end of it, instead of every target_update_interval steps.
-    """
     double = False
     sync_target_after_train = False
-    # Action masking (--mask-actions): > 0 means the observation's last channel holds the legal-action mask
-    # (ActionMaskObs). Set on the instance, so it is saved with the model and restored by load().
     action_mask_n = 0
-    # Imitation (--imitate): expert (pass-agg) observations / actions kept on the device for a large-margin
-    # loss (DQfD, Hester et al. 2018) added to every TD update. Not saved with the model.
     expert_obs = None
     expert_act = None
     imitate_weight = 0.0
     imitate_margin = 10.0
 
+    guided_explore = 0.0
+
     def _excluded_save_params(self):
-        return super()._excluded_save_params() + ["expert_obs", "expert_act"]
+        return super()._excluded_save_params() + ["expert_obs", "expert_act", "guided_explore"]
 
     def _margin_loss(self, batch_size):
-        """max_a [Q(s,a) + margin * (a != a_E)] - Q(s,a_E) over legal actions, on an expert minibatch.
-        Zero once the expert's action beats every other legal action by the margin. Returns (loss, accuracy)."""
         idx = th.randint(0, self.expert_obs.shape[0], (batch_size,), device=self.expert_obs.device)
         obs, act = self.expert_obs[idx], self.expert_act[idx]
         q = self.q_net(obs)
@@ -174,8 +112,6 @@ class LoggedDQN(DQN):
         with th.no_grad():
             next_obs = replay_data.next_observations
             if self.double:
-                # Online network picks the next action, target network scores it.
-                # (masked: the next action is chosen among legal actions only)
                 next_actions = self._masked(self.q_net(next_obs), next_obs).argmax(dim=1, keepdim=True)
                 next_q_values = th.gather(self.q_net_target(next_obs), 1, next_actions)
             else:
@@ -185,7 +121,6 @@ class LoggedDQN(DQN):
         return F.smooth_l1_loss(current_q_values, target_q_values), current_q_values
 
     def _legal(self, obs):
-        """(batch, n_actions) legal-action mask decoded from the observation's last channel."""
         flat = obs[:, -1].reshape(obs.shape[0], -1)[:, :self.action_mask_n]
         return flat > 0.5
 
@@ -193,7 +128,6 @@ class LoggedDQN(DQN):
         return q.masked_fill(~self._legal(obs), -1e9) if self.action_mask_n else q
 
     def predict(self, observation, state=None, episode_start=None, deterministic=False):
-        """With masking: greedy over legal actions, and epsilon-exploration samples a legal action."""
         if not self.action_mask_n:
             return super().predict(observation, state, episode_start, deterministic)
         obs = np.asarray(observation, dtype=np.float32)
@@ -205,12 +139,21 @@ class LoggedDQN(DQN):
         q[~legal] = -np.inf
         actions = q.argmax(axis=1)
         if not deterministic:
-            for i in np.flatnonzero(np.random.rand(len(batch)) < self.exploration_rate):
-                actions[i] = np.random.choice(np.flatnonzero(legal[i]))
+            explore = np.flatnonzero(np.random.rand(len(batch)) < self.exploration_rate)
+            guided = []
+            if self.guided_explore and self.env is not None and len(batch) == self.env.num_envs:
+                guided = [int(i) for i in explore if np.random.rand() < self.guided_explore]
+            if guided:
+                for i, a in zip(guided, self.env.env_method("expert_action", indices=guided)):
+                    actions[i] = a if legal[i, a] else 0
+            if self.guided_explore:
+                self.logger.record_mean("rollout/guided_frac", len(guided) / len(batch))
+            for i in explore:
+                if i not in guided:
+                    actions[i] = np.random.choice(np.flatnonzero(legal[i]))
         return (actions[0] if single else actions), state
 
     def _sample_action(self, learning_starts, action_noise=None, n_envs=1):
-        """The random warm-up before learning_starts also samples only legal actions."""
         if not self.action_mask_n or self.num_timesteps >= learning_starts:
             return super()._sample_action(learning_starts, action_noise, n_envs)
         legal = self._legal(np.asarray(self._last_obs))
@@ -220,7 +163,7 @@ class LoggedDQN(DQN):
     def train(self, gradient_steps: int, batch_size: int = 100) -> None:
         self.policy.set_training_mode(True)
         self._update_learning_rate(self.policy.optimizer)
-        if "train/grad_norm" not in self.logger.name_to_value:   # window was just written out
+        if "train/grad_norm" not in self.logger.name_to_value:
             self._grad_norm_max = 0.0
         losses = []
         for _ in range(gradient_steps):
@@ -249,17 +192,10 @@ class LoggedDQN(DQN):
 
 
 class DoubleDQN(LoggedDQN):
-    """Double DQN (van Hasselt et al., 2016): only the next-action choice in train() differs."""
     double = True
 
 
-# ----------------------------------------------------------------------------- environment
 class PotentialShaping(gym.Wrapper):
-    """reward = (r + gamma * V(s') - V(s)) / scale, with V(s') = 0 at the end of the game.
-    V(s) = w_city * (own cities - enemy cities) + w_strength * (own - enemy total strength of effective units),
-    read from the game AI's board after each step (the step that ends a turn includes the opponent's reply).
-    gamma must be the agent's discount for the optimal policy to stay unchanged."""
-
     def __init__(self, env, role, gamma, w_city, w_strength, scale, w_dist=0.0, w_capture=0.0):
         super().__init__(env)
         self.own, self.opp = role, ("red" if role == "blue" else "blue")
@@ -269,9 +205,6 @@ class PotentialShaping(gym.Wrapper):
         self.max_dist = None
 
     def city_distance(self, ai):
-        """Sum over own units of the distance (hex widths) to the nearest city the side does not hold yet.
-        A unit standing on a city its side holds counts 0 (holding it); a destroyed / ineffective unit counts
-        the map diameter, so losing a unit never raises V. If the side holds every city, distance to any city."""
         import map as hexmap
         owners = getattr(ai, "city_owners", None) or {}
         hexes = [ai.mapData.hexIndex[c] for c in owners]
@@ -294,11 +227,6 @@ class PotentialShaping(gym.Wrapper):
         return total
 
     def pending_captures(self, ai):
-        """City credit paid on the capturing move (the presentation's fix 1, done score-preserving):
-        cities an own unit stands on that the side does not own yet. Ownership only flips at the end of the
-        phase, so this counts the city swing the phase end is about to pay: 1 for a neutral city
-        (0 -> +1 city), 2 for an enemy city (-1 -> +1). Once the phase ends the city is owned and the term
-        drops back to 0, so the credit paid on the move is taken back on the step that ends the turn."""
         owners = getattr(ai, "city_owners", None) or {}
         n = 0.0
         for u in ai.unitData.units():
@@ -336,19 +264,10 @@ class PotentialShaping(gym.Wrapper):
 
 
 class CoveragePotential:
-    """Movement-cost city-coverage potential of the Lydian reward paper (sec. 6.1, eqs. 6.1-6.5), for Ordan.
-      d_i(c)  = cheapest terrain route of unit i to city c, in activations (sum of entry costs / 100,
-                mobility.cost of the unit's type; occupancy ignored, so it is a static per-map table)
-      C_c     = 1 - exp(-(1/kappa) * sum_own h_i exp(-d_i(c)/tau))     own coverage, saturates
-      T_c     = sum_enemy h_j exp(-d_j(c)/tau)                           enemy pressure
-      w_c     = 10 * (1 + mu_t * T_c + mu_z * [c not held by own side])  10 = city points per phase
-      Phi     = eta * sum_c w_c * C_c         (in score points; built from the learner's own side)
-    h = surviving strength fraction; destroyed / ineffective units contribute nothing."""
-
     def __init__(self, role, eta=4.0, kappa=1.0, tau=1.0, mu_t=0.5, mu_z=1.0):
         self.own, self.opp = role, ("red" if role == "blue" else "blue")
         self.eta, self.kappa, self.tau, self.mu_t, self.mu_z = eta, kappa, tau, mu_t, mu_z
-        self.table = None   # (unit type, hex id) -> np.array of activations to each city
+        self.table = None
         self.cities = None
 
     def _build(self, ai):
@@ -362,7 +281,6 @@ class CoveragePotential:
             cost = mobility.cost[t]
             per_city = []
             for cid in self.cities:
-                # reverse Dijkstra: D(v) = cost of going from v to the city; stepping v -> w costs cost(w)
                 dist = {cid: 0.0}
                 pq = [(0.0, cid)]
                 while pq:
@@ -407,14 +325,6 @@ class CoveragePotential:
 
 
 class PaperReward(gym.Wrapper):
-    """Ordan version of the paper's score-preserving reward (secs. 5.1, 5.3, 5.5):
-        r_t = sign * dS_t / c  +  beta_t * Phi(x_t+1) / c  -  Phi(x_t) / c,     Phi(terminal) = 0
-        beta_t = gamma_ph ** (player phases completed during step t)            (phase clock, eq. 5.6)
-    dS = raw score change of the step (RawRewArt underneath already applies the sign), c = 140 = city income
-    of one full turn with all 7 cities. beta_t goes to the learner as info['discount'] (PhaseDiscountBuffer),
-    so every decision inside a phase discounts the phase-end reward equally (beta = 1 within a phase).
-    With gamma_ph = 1 the undiscounted return is final score / c - Phi(x0) / c on every game."""
-
     def __init__(self, env, role, gamma_ph=0.995, c=140.0, **potential_kwargs):
         super().__init__(env)
         self.gamma_ph, self.c = gamma_ph, c
@@ -445,11 +355,85 @@ class PaperReward(gym.Wrapper):
         return obs, shaped, terminated, truncated, info
 
 
-class TurnInfoObs(gym.ObservationWrapper):
-    """Interface fix of the paper (sec. 6.2): two extra channels for the critic.
-      acted     1 at own units already asked to act this phase (AI18's canMove stays 1 after a wait)
-      remaining phases left / maxPhases, constant over the map (AI18 only has 0.9**phase)"""
+class CoverageShaping(gym.Wrapper):
+    def __init__(self, env, role, gamma, **potential_kwargs):
+        super().__init__(env)
+        self.gamma = gamma
+        self.phi = CoveragePotential(role, **potential_kwargs)
+        self.v = 0.0
 
+    def reset(self, **kwargs):
+        obs, info = self.env.reset(**kwargs)
+        import server
+        self.v = self.phi(server.getGymAI())
+        return obs, info
+
+    def step(self, action):
+        import server
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        v_next = 0.0 if terminated else self.phi(server.getGymAI())
+        shaped = reward + self.gamma * v_next - self.v
+        self.v = v_next
+        return obs, shaped, terminated, truncated, dict(info, raw_reward=reward)
+
+
+class TogetherPotential:
+    def __init__(self, role, k=10.0):
+        self.own, self.k = role, k
+
+    def __call__(self, ai):
+        units = [u for u in ai.unitData.units() if not u.ineffective and u.hex is not None]
+        ours = [u for u in units if u.faction == self.own]
+        theirs = [u for u in units if u.faction != self.own]
+        hits = {u.uniqueId: {t.uniqueId for t in u.findFireTargets(ai.unitData)} for u in units}
+        total = 0.0
+        for j in theirs:
+            attackers = [u for u in ours if j.uniqueId in hits[u.uniqueId]]
+            if not attackers:
+                continue
+            ids = {u.uniqueId for u in attackers}
+            a = sum(u.currentStrength for u in attackers)
+            t = sum(e.currentStrength for e in theirs if hits[e.uniqueId] & ids)
+            total += a - t
+        return self.k * total / 100.0
+
+
+class TogetherShaping(CoverageShaping):
+    def __init__(self, env, role, gamma, k=10.0):
+        gym.Wrapper.__init__(self, env)
+        self.gamma = gamma
+        self.phi = TogetherPotential(role, k)
+        self.v = 0.0
+
+
+class CityValuePotential:
+    def __init__(self, role):
+        self.own = role
+        self.p = None
+
+    def __call__(self, ai):
+        import server
+        if self.p is None:
+            sc = server.server.game.parameters()["score"]
+            self.p = sc["cityScore"] / max(1, len(getattr(ai, "city_owners", None) or {}))
+        occ = ai.unitData.occupancy
+        held = 0
+        for c, owner in (getattr(ai, "city_owners", None) or {}).items():
+            if occ.get(c):
+                owner = occ[c][0].faction
+            held += (owner == self.own) - (owner not in (self.own, "neutral"))
+        return self.p * max(ai.maxPhases - ai.phaseCount, 0) * held
+
+
+class CityValueShaping(CoverageShaping):
+    def __init__(self, env, role, gamma=1.0):
+        gym.Wrapper.__init__(self, env)
+        self.gamma = 1.0
+        self.phi = CityValuePotential(role)
+        self.v = 0.0
+
+
+class TurnInfoObs(gym.ObservationWrapper):
     def __init__(self, env):
         super().__init__(env)
         c, h, w = env.observation_space.shape
@@ -471,9 +455,6 @@ from stable_baselines3.common.type_aliases import ReplayBufferSamples
 
 
 class PhaseDiscountBuffer(ReplayBuffer):
-    """Replay buffer that stores a per-transition discount from info['discount'] (PaperReward) and returns it
-    as ReplayBufferSamples.discounts, which LoggedDQN._td_loss uses in place of gamma."""
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.discounts = np.ones((self.buffer_size, self.n_envs), dtype=np.float32)
@@ -483,7 +464,6 @@ class PhaseDiscountBuffer(ReplayBuffer):
         super().add(obs, next_obs, action, reward, done, infos)
 
     def _get_samples(self, batch_inds, env=None):
-        # same env index draw as the parent: draw it here and reuse it
         env_indices = np.random.randint(0, high=self.n_envs, size=(len(batch_inds),))
         if self.optimize_memory_usage:
             next_obs = self._normalize_obs(self.observations[(batch_inds + 1) % self.buffer_size, env_indices, :], env)
@@ -501,9 +481,6 @@ class PhaseDiscountBuffer(ReplayBuffer):
 
 
 def legal_actions(n):
-    """Hex action spaces: which of the n actions are legal for the unit about to move.
-    Action 0 (wait) always is; action a > 0 is legal if its target hex is a move target or holds an enemy
-    in range. Anything else is what gym_ai_surrogate silently turns into a wait. Returns (mask, mover)."""
     import server
     ai = server.getGymAI()
     legal = np.zeros(n, dtype=bool)
@@ -523,10 +500,6 @@ def legal_actions(n):
 
 
 def expert_action(n, attack=None):
-    """pass-agg's choice for the unit about to move, restricted to the n hex actions (imitation target).
-    Posture for the whole side from the strength comparison (pass_agg.getPosture); fire at a random enemy
-    if one is reachable by an action; else the move action with the best pass-agg hex score, if it beats
-    staying put; else wait (0). Mirrors gym_ai_surrogate: a hex that is a move target is a move."""
     import server
     import map as hexmap
     ai = server.getGymAI()
@@ -538,7 +511,7 @@ def expert_action(n, attack=None):
     for u in ai.unitData.units():
         if not u.ineffective and u.faction in strength:
             strength[u.faction] += u.currentStrength
-    if attack is None:   # pass-agg: one posture for the side; a teacher model passes its own per-unit choice
+    if attack is None:
         attack = strength[own] >= strength[opp]
     moves = mover.findMoveTargets(ai.mapData, ai.unitData)
     hex = mover.hex
@@ -571,9 +544,6 @@ def expert_action(n, attack=None):
 
 
 def teacher_posture(teacher):
-    """The posture a per-unit posture model (ai/multigym_unit_ai.py) picks for the unit about to move:
-    True = agg, False = pass, None = no unit to move. Builds that model's 18-channel observation from this
-    env's live board (same channels, same unit order) and takes its greedy choice."""
     import server
     import observation
     ai = server.getGymAI()
@@ -610,16 +580,39 @@ def teacher_posture(teacher):
 
 
 def teacher_action(n, teacher):
-    """The per-unit model's posture for the unit about to move (teacher_posture), carried out as a hex action."""
     attack = teacher_posture(teacher)
     return 0 if attack is None else expert_action(n, attack=attack)
 
 
-class ActionMaskObs(gym.ObservationWrapper):
-    """Hex action spaces (--mask-actions): append one channel holding the legal-action mask of the unit about
-    to move, in its first n cells (row-major). LoggedDQN reads it back to act, explore and bootstrap over
-    legal actions only, so the replay buffer stores each state's mask with it."""
+class ActionKindCount(gym.Wrapper):
+    counts = None
 
+    def __init__(self, env):
+        super().__init__(env)
+        self.n = int(env.action_space.n)
+        ActionKindCount.counts = dict(wait=0, move=0, fire=0, illegal=0)
+
+    def step(self, action):
+        import server
+        a = int(action)
+        kind = "wait"
+        if a > 0:
+            ai = server.getGymAI()
+            mover = ai.nextMover()
+            kind = "illegal"
+            if mover is not None and mover.hex is not None:
+                hex = mover.hex
+                d = (ai.oddXOffsets18 if hex.x_offset % 2 else ai.evenXOffsets18)[a - 1]
+                h = ai.mapData.hexIndex.get(f"hex-{hex.x_offset + d[0]}-{hex.y_offset + d[1]}")
+                if h is not None and h in mover.findMoveTargets(ai.mapData, ai.unitData):
+                    kind = "move"
+                elif h is not None and h in [f.hex for f in mover.findFireTargets(ai.unitData)]:
+                    kind = "fire"
+        ActionKindCount.counts[kind] += 1
+        return self.env.step(action)
+
+
+class ActionMaskObs(gym.ObservationWrapper):
     def __init__(self, env):
         super().__init__(env)
         self.n = int(env.action_space.n)
@@ -630,14 +623,11 @@ class ActionMaskObs(gym.ObservationWrapper):
     teacher = None
 
     def expert_action(self):
-        """Called through SubprocVecEnv.env_method during --imitate data collection."""
         if self.teacher is not None:
             return teacher_action(self.n, self.teacher)
         return expert_action(self.n)
 
     def set_teacher(self, path):
-        """--imitate-teacher: load a per-unit posture model (multigym-unit) in this worker; expert_action then
-        plays that model's pass / agg choice for each unit instead of pass-agg's side-wide posture."""
         self.teacher = DoubleDQN.load(path, device="cpu")
         return True
 
@@ -647,11 +637,20 @@ class ActionMaskObs(gym.ObservationWrapper):
         return np.concatenate([np.asarray(obs, dtype=np.float32), ch[None]], axis=0)
 
 
-class IdlePenalty(gym.Wrapper):
-    """Hex action spaces only: subtract `penalty` score points whenever the unit to move had a legal move or
-    shot but the action was wait (0), off-map, or illegal (all of which leave the unit sitting there).
-    A unit standing on a city hex is never penalized (holding the city)."""
+class BlendClock(gym.Wrapper):
+    def __init__(self, env, rewart_cls, ramp_own_steps):
+        super().__init__(env)
+        self.rewart_cls, self.ramp, self.n = rewart_cls, max(1, ramp_own_steps), 0
 
+    def step(self, action):
+        self.n += 1
+        self.rewart_cls.w = min(1.0, self.n / self.ramp)
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        info["blend_w"] = self.rewart_cls.w
+        return obs, reward, terminated, truncated, info
+
+
+class IdlePenalty(gym.Wrapper):
     def __init__(self, env, penalty):
         super().__init__(env)
         self.penalty = penalty
@@ -661,9 +660,9 @@ class IdlePenalty(gym.Wrapper):
         ai = server.getGymAI()
         legal, mover = legal_actions(int(self.env.action_space.n))
         if mover is None or mover.hex is None or mover.hex.id in (getattr(ai, "city_owners", None) or {}):
-            return False                    # holding a city is never idle
+            return False
         if not legal[1:].any():
-            return False                    # forced wait
+            return False
         return action == 0 or not legal[action]
 
     def step(self, action):
@@ -674,62 +673,55 @@ class IdlePenalty(gym.Wrapper):
 
 def make_env(scenario, obs, actions19, opponent, seed, monitor_path, behaviors=None, role="blue", shaping=None,
              idle_penalty=0.0, unit_postures=False, mask=False, turn_info=False, paper=None, opp_model=None,
-             default_reward=False):
-    """Factory run inside a worker process. Builds one Atlatl gym env with raw-score reward.
-
-    default_reward=True -> keep Atlatl's stock reward (BoronRewArt: negatives set to 0, +25 at game end, scaled
-                        by surviving strength) instead of the raw score change. For the before/after comparison.
-                        The stock reward has no sign flip, so for Red the score change is negated first and the
-                        same rule applied (otherwise Red would be paid for Blue's gains). info['score'] stays
-                        the game score.
-
-    opponent="unit-rl" + opp_model=<zip> -> the other side is played by that per-unit posture RL model
-                        (ai/unit_rl_opponent.py) instead of a script.
-
-    behaviors=None   -> hex-level env (gym_interface): each action is a move/fire target hex.
-    behaviors=[...]  -> behavior env (multigym): each action picks which scripted agent from the
-                        registry (e.g. "pass", "agg") makes the current unit's move. Uses its own
-                        fixed 17-channel observation, so `obs` and `actions19` are ignored.
-    shaping=dict(gamma, w_city, w_strength, scale) -> wrap in PotentialShaping, outside the Monitor
-                        (the monitor keeps logging the raw game score).
-    unit_postures=True -> behavior env where each action is pass/agg for one named unit, on the live board
-                        (ai/multigym_unit_ai.py; 18 channels). Needs behaviors == ["pass", "agg"].
-    mask=True        -> hex env with the legal-action mask appended as a last channel (ActionMaskObs).
-    turn_info=True   -> hex env with 'already acted' and 'phases left' channels (TurnInfoObs), before the mask.
-    paper=dict(...)  -> PaperReward (score/140 + coverage potential, phase-clock discount in info['discount']).
-    """
+             default_reward=False, live_obs=False, blend_ramp=0):
     def _init():
         os.chdir(SERVER_DIR)
         if str(SERVER_DIR) not in sys.path:
             sys.path.insert(0, str(SERVER_DIR))
         import server
         from ai.gym_ai_surrogate import RawRewArt
-        th.set_num_threads(1)       # workers only simulate the game
-        random.seed(seed)           # the scripted opponent's only randomness is python's random
+        th.set_num_threads(1)
+        random.seed(seed)
         np.random.seed(seed)
         if opponent == "unit-rl":
-            import airegistry   # first: imports the ai modules in an order that avoids a circular import
+            import airegistry
             import ai.unit_rl_opponent as unit_opp
             unit_opp.AI.model = DoubleDQN.load(opp_model, device="cpu")
         if behaviors:
             import multigym
             env = multigym.GymEnvironment(role=role, subAIs=list(behaviors), versusAI=opponent,
                                           scenario=scenario, actions19=False, saveReplay=False, verbose=False,
-                                          gymAI="multigym-unit" if unit_postures else "multigym")
+                                          gymAI="multigym-unit" if unit_postures else
+                                          ("multigym-live" if live_obs else "multigym"))
         else:
             import gym_interface
             env = gym_interface.GymEnvironment(role=role, versusAI=opponent, scenario=scenario,
                                                ai=obs, actions19=actions19, saveReplay=False, verbose=False)
-        if not default_reward:
-            server.getGymAI().rewart_class = RawRewArt   # takes effect at every reset()
+        blend_cls = None
+        if blend_ramp:
+            from ai.gym_ai_surrogate import BoronRewArt
+            sign = -1.0 if role == "red" else 1.0
+
+            class BlendRewArt(BoronRewArt):
+                w = 0.0
+
+                def engineeredReward(self, raw_reward, unitData, is_terminal=False):
+                    own = sign * raw_reward
+                    stock = super().engineeredReward(own, unitData, is_terminal)
+                    return (1.0 - BlendRewArt.w) * stock + BlendRewArt.w * own
+            server.getGymAI().rewart_class = blend_cls = BlendRewArt
+        elif not default_reward:
+            server.getGymAI().rewart_class = RawRewArt
         elif role == "red":
             from ai.gym_ai_surrogate import BoronRewArt
 
-            class BoronRewArtRed(BoronRewArt):   # the stock rule on Red's own score change
+            class BoronRewArtRed(BoronRewArt):
                 def engineeredReward(self, raw_reward, unitData, is_terminal=False):
                     return super().engineeredReward(-raw_reward, unitData, is_terminal)
             server.getGymAI().rewart_class = BoronRewArtRed
         env = Monitor(env, filename=monitor_path, info_keywords=("score",))
+        if blend_cls is not None:
+            env = BlendClock(env, blend_cls, blend_ramp)
         if turn_info and not behaviors:
             env = TurnInfoObs(env)
         if mask and not behaviors:
@@ -737,37 +729,51 @@ def make_env(scenario, obs, actions19, opponent, seed, monitor_path, behaviors=N
         if idle_penalty and not behaviors:
             env = IdlePenalty(env, idle_penalty)
         if shaping:
-            env = PotentialShaping(env, role, **shaping)
+            kw = dict(shaping)
+            if kw.pop("together", False):
+                env = TogetherShaping(env, role, **kw)
+            elif kw.pop("cityvalue", False):
+                env = CityValueShaping(env, role, **kw)
+            else:
+                env = (CoverageShaping if kw.pop("coverage", False) else PotentialShaping)(env, role, **kw)
         if paper:
             env = PaperReward(env, role, **paper)
         return env
     return _init
 
 
-# ----------------------------------------------------------------------------- logging
 class CsvEvalCallback(BaseCallback):
-    """Evaluate every `every` env steps (total across envs), append a row to eval.csv, keep the best model."""
-
     def __init__(self, eval_env, every, n_episodes, out_dir, save_at=()):
         super().__init__()
         self.eval_env, self.every, self.n_episodes = eval_env, every, n_episodes
         self.out_dir = Path(out_dir)
-        self.save_at = sorted(save_at)   # step counts at which to keep a model snapshot
+        self.save_at = sorted(save_at)
         self.next_at = every
         self.last_eval_at = -1
         self.best = -np.inf
         self.t0 = time.time()
         self.csv_path = self.out_dir / "eval.csv"
+        self.mix = ActionKindCount.counts is not None
         with open(self.csv_path, "w", newline="") as f:
-            csv.writer(f).writerow(["timesteps", "wall_s", "mean", "std", "min", "max", "mean_len", "n"])
+            csv.writer(f).writerow(["timesteps", "wall_s", "mean", "std", "min", "max", "mean_len", "n"]
+                                   + (["wait", "move", "fire", "illegal"] if self.mix else []))
 
     def _evaluate(self):
         self.last_eval_at = self.num_timesteps
+        if self.mix:
+            for k in ActionKindCount.counts:
+                ActionKindCount.counts[k] = 0
         rewards, lengths = evaluate_policy(self.model, self.eval_env, n_eval_episodes=self.n_episodes,
                                            deterministic=True, return_episode_rewards=True)
         row = [self.num_timesteps, round(time.time() - self.t0, 1), float(np.mean(rewards)),
                float(np.std(rewards)), float(np.min(rewards)), float(np.max(rewards)),
                float(np.mean(lengths)), len(rewards)]
+        if self.mix:
+            c = ActionKindCount.counts
+            tot = max(1, sum(c.values()))
+            row += [round(c[k] / tot, 4) for k in ("wait", "move", "fire", "illegal")]
+            for k in ("wait", "move", "fire", "illegal"):
+                self.logger.record(f"eval/{k}_share", c[k] / tot)
         with open(self.csv_path, "a", newline="") as f:
             csv.writer(f).writerow(row)
         self.logger.record("eval/mean_reward", row[2])
@@ -779,7 +785,7 @@ class CsvEvalCallback(BaseCallback):
             self.best = row[2]
             self.model.save(self.out_dir / "best_model")
         self.logger.record("eval/best_mean_reward", self.best)
-        self.logger.dump(self.num_timesteps)   # write now, at this step (also what wandb picks up)
+        self.logger.dump(self.num_timesteps)
         print(f"[eval] t={self.num_timesteps:>9,}  mean={row[2]:9.1f}  std={row[3]:8.1f}  "
               f"best={self.best:9.1f}  wall={row[1]:8.0f}s", flush=True)
 
@@ -795,15 +801,11 @@ class CsvEvalCallback(BaseCallback):
         return True
 
     def _on_training_end(self):
-        # Final eval, unless a scheduled one just ran (within one collection of steps).
         if self.num_timesteps - self.last_eval_at > self.every // 10:
             self._evaluate()
 
 
-# ----------------------------------------------------------------------------- main
 def collect_expert(model, env, n_steps):
-    """Play pass-agg's choices (expert_action) through the training envs for n_steps transitions. Each one goes
-    into the replay buffer; observations and actions are also returned for the margin loss."""
     obs = env.reset()
     obs_l, act_l, scores = [], [], []
     while len(act_l) * env.num_envs < n_steps:
@@ -823,7 +825,6 @@ def collect_expert(model, env, n_steps):
 
 
 def pretrain(model, steps, batch_size, sync_every=1000):
-    """Supervised start (DQfD pretraining): TD loss on the expert-filled replay buffer + margin loss."""
     model.policy.set_training_mode(True)
     opt = model.policy.optimizer
     for i in range(1, steps + 1):
@@ -874,7 +875,6 @@ def main():
     ap.add_argument("--eval-episodes", type=int, default=10)
     ap.add_argument("--save-at", default="", help="comma list of step counts to keep model snapshots, "
                                                   "e.g. 500000,1000000,1200000 -> model_500k.zip, ...")
-    # DQN / DDQN
     ap.add_argument("--buffer-size", type=int, default=200_000, help="replay buffer capacity in transitions (DQN / Double DQN only)")
     ap.add_argument("--no-optimize-memory", action="store_true",
                     help="store next_obs separately (2x replay memory). Default stores each obs once, which is "
@@ -888,15 +888,20 @@ def main():
                          "interleaved training (update every 4 steps, target every --target-update steps).")
     ap.add_argument("--sleep-steps", type=int, default=None,
                     help="gradient steps per sleep; default wake-steps / 4 = same updates per transition as interleaved")
-    # PPO
     ap.add_argument("--n-steps", type=int, default=512, help="PPO rollout length per env")
     ap.add_argument("--batch-size", type=int, default=None, help="default: 256 for PPO, 64 for DQN")
     ap.add_argument("--lr", type=float, default=None, help="default: SB3's (3e-4 PPO, 1e-4 DQN)")
     ap.add_argument("--gamma", type=float, default=None,
                     help="discount factor; default SB3's 0.99. Longer games may want 0.995-0.999.")
-    # Reward shaping (training envs only; evaluation always reports the raw game score)
-    ap.add_argument("--shaping", default="none", choices=["none", "potential"],
-                    help="potential: reward = (score change + gamma*V(next) - V(now)) / --reward-scale")
+    ap.add_argument("--live-obs", action="store_true",
+                    help="--behaviors without --unit-postures: build the observation from the live board "
+                         "(ai/multigym_live_ai.py) instead of multigym_ai's initial state. Run tag: _live")
+    ap.add_argument("--together-k", type=float, default=10.0,
+                    help="--shaping together: points per 100 strength of local advantage (10 = one city, one phase)")
+    ap.add_argument("--shaping", default="none", choices=["none", "potential", "coverage", "together", "cityvalue"],
+                    help="potential: reward = (score change + gamma*V(next) - V(now)) / --reward-scale; "
+                         "coverage: score change + gamma*Phi(next) - Phi(now), Phi = the paper's city-coverage "
+                         "potential (--paper-eta, --paper-mu-t, --paper-mu-z), nothing else changed")
     ap.add_argument("--shape-city", type=float, default=200.0, help="V points per city of lead")
     ap.add_argument("--shape-capture", type=float, default=0.0,
                     help="V points per pending city capture (own unit on a city not yet owned; 2x for an enemy "
@@ -924,8 +929,20 @@ def main():
     ap.add_argument("--imitate-eps", type=float, default=0.1, help="starting exploration rate after pretraining")
     ap.add_argument("--imitate-teacher", type=str, default=None,
                     help="imitate this per-unit posture model (.zip from a --unit-postures run) instead of pass-agg")
+    ap.add_argument("--log-action-mix", action="store_true",
+                    help="hex actions: also write the wait/move/fire/illegal share of each evaluation's games to "
+                         "eval.csv (and eval/*_share)")
+    ap.add_argument("--guided-explore", type=float, default=0.0,
+                    help="share of exploration steps that play pass-agg's move instead of a random legal move "
+                         "(hex actions with --mask-actions only; no imitation loss)")
+    ap.add_argument("--init-model", type=str, default=None,
+                    help="start from this saved model's weights (.zip, same network and action space), e.g. a 1M "
+                         "checkpoint of a default-reward run, then keep training on --reward")
+    ap.add_argument("--init-eps", type=float, default=0.1, help="starting exploration rate with --init-model")
     ap.add_argument("--final-eps", type=float, default=0.05, help="exploration rate after the decay (SB3: 0.05)")
-    ap.add_argument("--reward", default="raw", choices=["raw", "default"],
+    ap.add_argument("--blend-ramp", type=int, default=1_500_000,
+                    help="--reward blend: training steps over which w goes from 0 (all default) to 1 (all game score)")
+    ap.add_argument("--reward", default="raw", choices=["raw", "default", "blend"],
                     help="raw = change in game score (RawRewArt, what every run uses); default = Atlatl's stock "
                          "BoronRewArt (sign-flipped first for Red), for the before/after comparison. eval.csv is then in that "
                          "reward's units; game scores are in monitor/*.monitor.csv and the 25-game tests")
@@ -935,7 +952,6 @@ def main():
                     help="how many of the --n-envs training envs play against --opp-model (the rest: --opponent)")
     ap.add_argument("--out-root", type=Path, default=REPO_DIR / "models")
     ap.add_argument("--run-name", default=None)
-    # Weights & Biases (optional). Off unless --wandb-project is given.
     ap.add_argument("--wandb-project", default=None, help="enable wandb logging to this project")
     ap.add_argument("--wandb-entity", default=None, help="wandb user or team (default: your default entity)")
     ap.add_argument("--wandb-group", default=None, help="default: <scenario>_<obs>_a<actions>_c<ch>x<layers>")
@@ -943,20 +959,22 @@ def main():
                     help="offline writes locally; upload later with `wandb sync`")
     args = ap.parse_args()
 
-    # commas or colons (sbatch --export splits on commas, so use pass:agg:field there)
     behaviors = [b.strip() for b in re.split(r"[,:]", args.behaviors) if b.strip()] if args.behaviors else None
-    # Short label for the action space, used in run names, plots, and wandb.
     if args.unit_postures and behaviors != ["pass", "agg"]:
         ap.error("--unit-postures needs --behaviors pass,agg (action 0 = pass, 1 = agg)")
     if args.mask_actions and (behaviors or args.algo == "ppo"):
         ap.error("--mask-actions is for the hex action spaces with --algo dqn or ddqn")
     if args.imitate and not args.mask_actions:
         ap.error("--imitate needs --mask-actions (hex action spaces, dqn / ddqn)")
-    if args.reward == "default" and (args.shaping != "none" or args.paper_reward):
-        ap.error("--reward default: no shaping")
-    space_tag = (f"{'unit' if args.unit_postures else 'beh'}-{'-'.join(behaviors)}" if behaviors
+    if args.reward == "blend" and (args.shaping != "none" or args.paper_reward or args.behaviors):
+        ap.error("--reward blend: hex envs only, no --shaping / --paper-reward")
+    if args.reward == "default" and (args.shaping == "potential" or args.paper_reward):
+        ap.error("--reward default: only --shaping coverage can be added (it is added on top of the stock reward)")
+    if args.live_obs and (not behaviors or args.unit_postures):
+        ap.error("--live-obs is for --behaviors without --unit-postures (the other envs already use the live board)")
+    space_tag = (f"{'unit' if args.unit_postures else 'beh'}-{'-'.join(behaviors)}{'_live' if args.live_obs else ''}"
+                 if behaviors
                  else f"{args.obs}_a{args.actions}" + ("_mask" if args.mask_actions else ""))
-    # PPO has no replay buffer, so only DQN-family run names carry the buffer size.
     buf_tag = f"_b{args.buffer_size // 1000}k" if args.algo in ("dqn", "ddqn") else ""
     if args.wake_steps:
         if args.algo == "ppo":
@@ -966,6 +984,9 @@ def main():
         args.sleep_steps = args.sleep_steps or args.wake_steps // 4
     ws_tag = f"_ws{args.wake_steps // 1000}k" if args.wake_steps else ""
     shape_tag = ("_pbrs" if args.shaping == "potential" else "") + (
+        f"_phi_e{args.paper_eta:g}" if args.shaping == "coverage" else "") + (
+        f"_tog_k{args.together_k:g}" if args.shaping == "together" else "") + (
+        "_cityval" if args.shaping == "cityvalue" else "") + (
         f"d{args.shape_dist:g}c{args.shape_city:g}s{args.shape_strength:g}"
         if args.shaping == "potential" and args.shape_dist else "") + (
         f"_cap{args.shape_capture:g}" if args.shaping == "potential" and args.shape_capture else "") + (
@@ -976,24 +997,30 @@ def main():
         f"_vsunit{args.opp_model_envs}" if args.opp_model_envs else "") + (
         "_pt0" if args.imitate and args.imitate_pretrain == 0 else "") + (
         "_rwdefault" if args.reward == "default" else "") + (
+        f"_rwblend{args.blend_ramp // 1000}k" if args.reward == "blend" else "") + (
         f"_eps{args.final_eps:g}" if args.final_eps != 0.05 else "") + (
         f"_g{args.gamma:g}" if args.gamma is not None else "") + (
-        f"_paper_e{args.paper_eta:g}_gph{args.paper_gamma_ph:g}" if args.paper_reward else "")
+        f"_paper_e{args.paper_eta:g}_gph{args.paper_gamma_ph:g}" if args.paper_reward else "") + (
+        "_init" if args.init_model else "") + (
+        f"_guided{args.guided_explore:g}" if args.guided_explore else "")
     paper = (dict(gamma_ph=args.paper_gamma_ph, eta=args.paper_eta, mu_t=args.paper_mu_t, mu_z=args.paper_mu_z)
              if args.paper_reward else None)
     if args.paper_reward and (args.behaviors or args.algo == "ppo" or args.shaping != "none"):
         ap.error("--paper-reward: hex envs, dqn/ddqn, and no other --shaping")
-    # Same discount in the shaping term as in the agent (SB3's default 0.99 for DQN and PPO).
     shaping = (dict(gamma=args.gamma if args.gamma is not None else 0.99, w_city=args.shape_city,
                     w_strength=args.shape_strength, scale=args.reward_scale, w_dist=args.shape_dist,
                     w_capture=args.shape_capture)
-               if args.shaping == "potential" else None)
-    # Network label: c64x7 = hex CNN with 64 channels x 7 layers, tf128x4 = transformer width 128 x 4 layers.
+               if args.shaping == "potential" else
+               dict(coverage=True, gamma=args.gamma if args.gamma is not None else 0.99, eta=args.paper_eta,
+                    mu_t=args.paper_mu_t, mu_z=args.paper_mu_z)
+               if args.shaping == "coverage" else
+               dict(together=True, gamma=args.gamma if args.gamma is not None else 0.99, k=args.together_k)
+               if args.shaping == "together" else
+               dict(cityvalue=True) if args.shaping == "cityvalue" else None)
     arch_tag = (f"tf{args.tf_dim}x{args.tf_layers}" if args.arch == "transformer"
                 else f"c{args.conv_channels}x{args.conv_layers}")
     run_name = args.run_name or (f"{args.algo}_{args.steps // 1000}k{buf_tag}_{space_tag}"
                                  f"_{arch_tag}{ws_tag}{shape_tag}_s{args.seed}")
-    # Red runs live in <scenario>-red/ so their plots and tables never mix with Blue's.
     out_dir = args.out_root / (args.scenario + ("-red" if args.role == "red" else "")) / run_name
     (out_dir / "monitor").mkdir(parents=True, exist_ok=True)
 
@@ -1001,27 +1028,26 @@ def main():
     np.random.seed(args.seed)
     th.manual_seed(args.seed)
     device = "cuda" if th.cuda.is_available() else "cpu"
-    # Env workers are separate processes; the main process only runs the network. Without a cap,
-    # PyTorch starts one CPU thread per core on the node and oversubscribes it.
     cpus = int(os.environ.get("SLURM_CPUS_PER_TASK", os.cpu_count() or 1))
     th.set_num_threads(max(1, min(4 if th.cuda.is_available() else 8, cpus - args.n_envs)))
 
     actions19 = args.actions == 19
-    # --opp-model: the first --opp-model-envs training envs play that per-unit RL model, the rest args.opponent.
-    # (monitor/env{k}.monitor.csv keeps them apart; the eval env always plays args.opponent.)
     opp_model = str(Path(args.opp_model).resolve()) if args.opp_model else None
     env_fns = [make_env(args.scenario, args.obs, actions19,
                         "unit-rl" if k < args.opp_model_envs else args.opponent, args.seed * 1000 + k,
                         str(out_dir / "monitor" / f"env{k}"), behaviors, args.role, shaping, args.idle_penalty,
                         args.unit_postures, args.mask_actions, args.paper_reward, paper, opp_model,
-                        default_reward=args.reward == "default")
+                        default_reward=args.reward == "default", live_obs=args.live_obs,
+                        blend_ramp=args.blend_ramp // args.n_envs if args.reward == "blend" else 0)
                for k in range(args.n_envs)]
     train_env = SubprocVecEnv(env_fns)
-    # The main process holds no training env, so it can hold exactly one eval env.
     eval_env = DummyVecEnv([make_env(args.scenario, args.obs, actions19, args.opponent,
                                      args.seed * 1000 + 999, str(out_dir / "monitor" / "eval"), behaviors, args.role,
                                      unit_postures=args.unit_postures, mask=args.mask_actions,
-                                     turn_info=args.paper_reward, default_reward=args.reward == "default")])
+                                     turn_info=args.paper_reward, default_reward=args.reward == "default",
+                                     live_obs=args.live_obs)])
+    if args.log_action_mix:
+        eval_env.envs[0] = ActionKindCount(eval_env.envs[0])
 
     if args.arch == "transformer":
         policy_kwargs = dict(features_extractor_class=HexTransformer, normalize_images=False,
@@ -1045,17 +1071,14 @@ def main():
     else:
         cls = DoubleDQN if args.algo == "ddqn" else LoggedDQN
         if args.wake_steps:
-            # One collection = the whole wake phase (train_freq counts per env); one train() call = the sleep.
-            # The target net is synced at the end of each sleep, so SB3's own target update is switched off.
             schedule = dict(train_freq=(args.wake_steps // args.n_envs, "step"), gradient_steps=args.sleep_steps,
                             target_update_interval=10 ** 12)
         else:
-            # train_freq is per env, so with n envs: 4*n transitions per collection, n gradient steps
-            # = SB3's single-env ratio of one update per 4 transitions.
             schedule = dict(train_freq=4, gradient_steps=args.n_envs, target_update_interval=args.target_update)
         model = cls(DQNCnnPolicy, train_env, buffer_size=args.buffer_size,
                     learning_starts=0 if args.imitate else args.learning_starts, batch_size=args.batch_size or 64,
-                    exploration_initial_eps=args.imitate_eps if args.imitate else 1.0,
+                    exploration_initial_eps=(args.imitate_eps if args.imitate else
+                                             args.init_eps if args.init_model else 1.0),
                     exploration_fraction=args.exploration_fraction, exploration_final_eps=args.final_eps,
                     optimize_memory_usage=not args.no_optimize_memory,
                     replay_buffer_kwargs=dict(handle_timeout_termination=False),
@@ -1063,6 +1086,12 @@ def main():
         model.sync_target_after_train = bool(args.wake_steps)
         if args.mask_actions:
             model.action_mask_n = int(train_env.action_space.n)
+        if args.guided_explore:
+            assert args.mask_actions and not behaviors, "--guided-explore needs --mask-actions and hex actions"
+            model.guided_explore = args.guided_explore
+        if args.init_model:
+            model.set_parameters(str(Path(args.init_model).resolve()), exact_match=True, device=device)
+            print(f"init: weights from {args.init_model}", flush=True)
 
     config = dict(vars(args), run_name=run_name, out_root=str(args.out_root), device=device,
                   gpu=th.cuda.get_device_name(0) if device == "cuda" else None,
@@ -1070,20 +1099,20 @@ def main():
                   obs_shape=list(train_env.observation_space.shape),
                   n_actions=int(train_env.action_space.n),
                   reward=("potential shaping " + json.dumps(shaping)) if shaping else
-                         ("BoronRewArt (Atlatl default)" if args.reward == "default" else "RawRewArt (raw score delta)"),
+                         ("BoronRewArt (Atlatl default)" if args.reward == "default" else
+                          f"blend: (1-w)*BoronRewArt + w*RawRewArt, w 0->1 over {args.blend_ramp} steps; "
+                          "eval env: RawRewArt" if args.reward == "blend" else "RawRewArt (raw score delta)"),
                   shaping_params=shaping, shape_tag=shape_tag,
                   model_class=type(model).__name__,
                   n_params=sum(p.numel() for p in model.policy.parameters()),
                   started=time.strftime("%Y-%m-%d %H:%M:%S"),
                   action_space=space_tag, behaviors=behaviors, arch_tag=arch_tag)
-    if behaviors:   # multigym ignores these two; record what actually ran
+    if behaviors:
         config.update(obs=f"multigym{config['obs_shape'][0]}", actions=len(behaviors))
     (out_dir / "config.json").write_text(json.dumps(config, indent=2))
     print(json.dumps(config, indent=2), flush=True)
 
-    # Readable wandb name, e.g. Red_72_dqn_Action7_1M, Blue_36_ppo_Behav-pass-agg.
-    # <side>_<game length in phases>_<algo>_<action space>[_<replay buffer>]; PPO has no buffer.
-    import server as _srv   # the eval env above initialised the game server in this process
+    import server as _srv
     phases = _srv.server.game.parameters()["score"]["maxPhases"]
     def _short(n):
         return f"{n / 1e6:g}M" if n >= 1e6 else f"{n / 1e3:g}k"
@@ -1094,16 +1123,13 @@ def main():
         f"_WS{_short(args.wake_steps)}" if args.wake_steps else "") + (
         "_TF" if args.arch == "transformer" else "") + ("_Shaped" if shaping else "") + (
         ("_ImitUnitRL" if args.imitate_teacher else "_Imit") if args.imitate else "") + (f"_Gamma{args.gamma:g}" if args.gamma is not None else "") + (
-        "_PaperReward" if args.paper_reward else "")
+        "_PaperReward" if args.paper_reward else "") + ("_Init" if args.init_model else "")
     config.update(display_name=display_name, max_phases=phases)
     (out_dir / "config.json").write_text(json.dumps(config, indent=2))
 
     run = None
     if args.wandb_project:
         import wandb
-        # Must start before model.learn() creates the TensorBoard writer, so the sync hooks it.
-        # Everything SB3 logs (rollout/ep_rew_mean, train/loss, eval/*, ...) then streams live,
-        # with the x-axis = total env steps.
         run = wandb.init(
             project=args.wandb_project, entity=args.wandb_entity, mode=args.wandb_mode,
             group=args.wandb_group or (f"{args.scenario}_{args.role}_{space_tag}"

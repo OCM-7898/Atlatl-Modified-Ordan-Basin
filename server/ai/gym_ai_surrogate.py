@@ -468,6 +468,49 @@ class AI18(AI):
     def getNFeatures(self):
         return 18
 
+class AI18Fixed(AI18):
+    def reset(self):
+        AI18.reset(self)
+        self.reward_score = 0
+        self.max_abs_score = None
+    def process(self, message, response_fn):
+        result = AI18.process(self, message, response_fn)
+        msgD = json.loads(message)
+        if msgD['type'] == "parameters":
+            scoreD = msgD['parameters']['score']
+            strength = {"blue":0, "red":0}
+            for unt in self.unitData.units():
+                strength[unt.faction] += unt.currentStrength
+            self.max_abs_score = ( abs(scoreD['cityScore']) * scoreD['maxPhases']
+                                   + max(strength["red"], abs(scoreD['lossPenalty']) * strength["blue"]) )
+        return result
+    def updateLocalState(self, obs):
+        for unitObs in obs['units']:
+            uniqueId = unitObs['faction'] + " " + unitObs['longName']
+            un = self.unitData.unitIndex[ uniqueId ]
+            un.partialObsUpdate( unitObs, self.unitData, self.mapData )
+        if getattr(self.rewArt, "original_strength", 0) is None:
+            self.rewArt.engineeredReward(0, self.unitData, False)
+        self.last_score = obs['status']['score']
+        self.city_owners = obs['status']['cityOwner']
+    def action_result(self):
+        self.accumulated_reward = self.rewArt.engineeredReward(self.last_score - self.reward_score,
+                                                               self.unitData, self.last_terminal)
+        self.reward_score = self.last_score
+        return AI18.action_result(self)
+    def observation(self):
+        next_mover = self.nextMover()
+        obs = AI18.observation(self)
+        obs[1] = self.feature(self.yetToActFeature, "unit")
+        obs[13] = self.feature(legalMoveFeatureFactory(self.legalMoveHexes(next_mover)), "hex")
+        obs[17] = self.feature(constantFeatureFactory(
+                        min(max(0.5 + 0.5*self.score/self.max_abs_score, 0.0), 1.0)), "hex")
+        return obs
+    def yetToActFeature(self, unt):
+        if unt.faction == self.role and not unt.ineffective and not self.attempted_moveD[unt.uniqueId]:
+            return 1.0
+        return 0.0
+
 async def client(ai, uri):
     async with websockets.connect(uri) as websocket:
         while True:
