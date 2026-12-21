@@ -2,6 +2,7 @@ import asyncio
 import websockets
 import json
 import argparse
+import random
 import numpy as np
 
 # This AI has a representation of the map and units, and updates the unit representation as it changes
@@ -469,8 +470,11 @@ class AI18(AI):
         return 18
 
 class AI18Fixed(AI18):
+    shuffle_units = False
     def reset(self):
         AI18.reset(self)
+        self.order = []
+        self.order_phase = None
         self.reward_score = 0
         self.max_abs_score = None
     def process(self, message, response_fn):
@@ -506,6 +510,17 @@ class AI18Fixed(AI18):
         obs[17] = self.feature(constantFeatureFactory(
                         min(max(0.5 + 0.5*self.score/self.max_abs_score, 0.0), 1.0)), "hex")
         return obs
+    def nextMover(self):
+        if not self.shuffle_units:
+            return AI18.nextMover(self)
+        if self.order_phase != self.phaseCount:
+            self.order = [un for un in self.unitData.units() if un.faction == self.role]
+            random.shuffle(self.order)
+            self.order_phase = self.phaseCount
+        for un in self.order:
+            if not self.attempted_moveD[un.uniqueId] and not un.ineffective:
+                return un
+        return None
     def yetToActFeature(self, unt):
         if unt.faction == self.role and not unt.ineffective and not self.attempted_moveD[unt.uniqueId]:
             return 1.0

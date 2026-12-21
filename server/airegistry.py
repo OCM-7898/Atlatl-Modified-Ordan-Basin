@@ -12,6 +12,7 @@ import ai.multigym_ai
 import ai.multigym_unit_ai
 import ai.multigym_live_ai
 import ai.unit_rl_opponent
+import ai.hex_rl_opponent
 import ai.pass_agg
 import ai.pass_agg_fp
 import ai.pass_agg_fog
@@ -77,6 +78,7 @@ ai_registry = {
               "multigym-live": (ai.multigym_live_ai.AI, {"mode":"training"}),
               "multigym-unit": (ai.multigym_unit_ai.AI, {"mode":"training"}),
               "unit-rl": (ai.unit_rl_opponent.AI, {}),
+              "hex-rl": (ai.hex_rl_opponent.AI, {}),
               "multi-ai-rl": (ai.multigym_ai.AI, {"mode":"production", "dqn":True}),
               "multi-ai-rl-ppo": (ai.multigym_ai.AI, {"mode":"production", "dqn":False}),
               "burt-reynolds-lab2" : (ai.burt_reynolds_lab2.AI, {}),

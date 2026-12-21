@@ -47,6 +47,8 @@ def make_env(cfg):
         env = gym_interface.GymEnvironment(role=role, versusAI=cfg["opponent"], scenario=cfg["scenario"],
                                            ai=cfg["obs"], actions19=(cfg["actions"] == 19))
     server.getGymAI().rewart_class = RawRewArt
+    if cfg.get("shuffle_units"):
+        server.getGymAI().shuffle_units = True
     if cfg.get("paper_reward") and not cfg.get("behaviors"):
         from train_ordan import TurnInfoObs
         env = TurnInfoObs(env)

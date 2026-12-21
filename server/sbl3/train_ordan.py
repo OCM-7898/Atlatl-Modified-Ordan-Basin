@@ -48,7 +48,7 @@ class HexBlock(nn.Module):
 
 class HexCNN(BaseFeaturesExtractor):
     def __init__(self, observation_space: gym.spaces.Box, features_dim=512, conv_channels=64,
-                 conv_layers=7, residual=False):
+                 conv_layers=7, residual=False, layer_norm=False):
         super().__init__(observation_space, features_dim)
         in_ch = observation_space.shape[0]
         layers = OrderedDict(conv0=HexBlock(in_ch, conv_channels, residual=False))
@@ -58,7 +58,8 @@ class HexCNN(BaseFeaturesExtractor):
         self.cnn = nn.Sequential(layers)
         with th.no_grad():
             n_flat = self.cnn(th.as_tensor(observation_space.sample()[None]).float()).shape[1]
-        self.linear = nn.Sequential(nn.Linear(n_flat, features_dim), nn.ReLU())
+        norm = [nn.LayerNorm(features_dim)] if layer_norm else []
+        self.linear = nn.Sequential(nn.Linear(n_flat, features_dim), *norm, nn.ReLU())
 
     def forward(self, obs):
         return self.linear(self.cnn(obs.float()))
@@ -193,6 +194,35 @@ class LoggedDQN(DQN):
 
 class DoubleDQN(LoggedDQN):
     double = True
+
+
+class MaskedActorCriticPolicy(ActorCriticCnnPolicy):
+    def __init__(self, *args, action_mask_n=0, **kwargs):
+        self.action_mask_n = action_mask_n
+        self._legal = None
+        super().__init__(*args, **kwargs)
+
+    def _get_constructor_parameters(self):
+        return dict(super()._get_constructor_parameters(), action_mask_n=self.action_mask_n)
+
+    def _set_legal(self, obs):
+        self._legal = obs[:, -1].reshape(obs.shape[0], -1)[:, :self.action_mask_n] > 0.5
+
+    def forward(self, obs, deterministic=False):
+        self._set_legal(obs)
+        return super().forward(obs, deterministic)
+
+    def evaluate_actions(self, obs, actions):
+        self._set_legal(obs)
+        return super().evaluate_actions(obs, actions)
+
+    def get_distribution(self, obs):
+        self._set_legal(obs)
+        return super().get_distribution(obs)
+
+    def _get_action_dist_from_latent(self, latent_pi):
+        logits = self.action_net(latent_pi).masked_fill(~self._legal, -1e8)
+        return self.action_dist.proba_distribution(action_logits=logits)
 
 
 class PotentialShaping(gym.Wrapper):
@@ -356,9 +386,12 @@ class PaperReward(gym.Wrapper):
 
 
 class CoverageShaping(gym.Wrapper):
-    def __init__(self, env, role, gamma, **potential_kwargs):
+    score_scale = 1.0
+
+    def __init__(self, env, role, gamma, score_scale=1.0, **potential_kwargs):
         super().__init__(env)
         self.gamma = gamma
+        self.score_scale = score_scale
         self.phi = CoveragePotential(role, **potential_kwargs)
         self.v = 0.0
 
@@ -372,7 +405,7 @@ class CoverageShaping(gym.Wrapper):
         import server
         obs, reward, terminated, truncated, info = self.env.step(action)
         v_next = 0.0 if terminated else self.phi(server.getGymAI())
-        shaped = reward + self.gamma * v_next - self.v
+        shaped = reward + (self.gamma * v_next - self.v) / self.score_scale
         self.v = v_next
         return obs, shaped, terminated, truncated, dict(info, raw_reward=reward)
 
@@ -673,7 +706,7 @@ class IdlePenalty(gym.Wrapper):
 
 def make_env(scenario, obs, actions19, opponent, seed, monitor_path, behaviors=None, role="blue", shaping=None,
              idle_penalty=0.0, unit_postures=False, mask=False, turn_info=False, paper=None, opp_model=None,
-             default_reward=False, live_obs=False, blend_ramp=0):
+             default_reward=False, live_obs=False, blend_ramp=0, score_scale=1.0, shuffle_units=False):
     def _init():
         os.chdir(SERVER_DIR)
         if str(SERVER_DIR) not in sys.path:
@@ -711,7 +744,13 @@ def make_env(scenario, obs, actions19, opponent, seed, monitor_path, behaviors=N
                     return (1.0 - BlendRewArt.w) * stock + BlendRewArt.w * own
             server.getGymAI().rewart_class = blend_cls = BlendRewArt
         elif not default_reward:
-            server.getGymAI().rewart_class = RawRewArt
+            if score_scale != 1.0:
+                class ScaledRewArt(RawRewArt):
+                    def engineeredReward(self, reward, unitData=None, is_terminal=False):
+                        return super().engineeredReward(reward, unitData, is_terminal) / score_scale
+                server.getGymAI().rewart_class = ScaledRewArt
+            else:
+                server.getGymAI().rewart_class = RawRewArt
         elif role == "red":
             from ai.gym_ai_surrogate import BoronRewArt
 
@@ -719,6 +758,13 @@ def make_env(scenario, obs, actions19, opponent, seed, monitor_path, behaviors=N
                 def engineeredReward(self, raw_reward, unitData, is_terminal=False):
                     return super().engineeredReward(-raw_reward, unitData, is_terminal)
             server.getGymAI().rewart_class = BoronRewArtRed
+        if default_reward and score_scale != 1.0:
+            class ScaledDefaultRewArt(server.getGymAI().rewart_class):
+                def engineeredReward(self, raw_reward, unitData, is_terminal=False):
+                    return super().engineeredReward(raw_reward, unitData, is_terminal) / score_scale
+            server.getGymAI().rewart_class = ScaledDefaultRewArt
+        if shuffle_units:
+            server.getGymAI().shuffle_units = True
         env = Monitor(env, filename=monitor_path, info_keywords=("score",))
         if blend_cls is not None:
             env = BlendClock(env, blend_cls, blend_ramp)
@@ -866,6 +912,12 @@ def main():
     ap.add_argument("--conv-channels", type=int, default=64)
     ap.add_argument("--conv-layers", type=int, default=7)
     ap.add_argument("--residual", action="store_true")
+    ap.add_argument("--score-scale", type=float, default=1.0,
+                    help="--reward raw: divide the score change by this in training (10 = one city held for one "
+                         "phase counts as 1). eval.csv stays in game score")
+    ap.add_argument("--n-step", type=int, default=1, help="dqn / ddqn: multi-step TD, look this many steps ahead")
+    ap.add_argument("--layer-norm", action="store_true",
+                    help="hex CNN: LayerNorm on the 512 features, before their ReLU")
     ap.add_argument("--tf-dim", type=int, default=128, help="transformer token width")
     ap.add_argument("--tf-layers", type=int, default=4)
     ap.add_argument("--tf-heads", type=int, default=4)
@@ -893,6 +945,8 @@ def main():
     ap.add_argument("--lr", type=float, default=None, help="default: SB3's (3e-4 PPO, 1e-4 DQN)")
     ap.add_argument("--gamma", type=float, default=None,
                     help="discount factor; default SB3's 0.99. Longer games may want 0.995-0.999.")
+    ap.add_argument("--shuffle-units", action="store_true",
+                    help="gym18_fixed: own units act in a new random order every phase")
     ap.add_argument("--live-obs", action="store_true",
                     help="--behaviors without --unit-postures: build the observation from the live board "
                          "(ai/multigym_live_ai.py) instead of multigym_ai's initial state. Run tag: _live")
@@ -962,14 +1016,22 @@ def main():
     behaviors = [b.strip() for b in re.split(r"[,:]", args.behaviors) if b.strip()] if args.behaviors else None
     if args.unit_postures and behaviors != ["pass", "agg"]:
         ap.error("--unit-postures needs --behaviors pass,agg (action 0 = pass, 1 = agg)")
-    if args.mask_actions and (behaviors or args.algo == "ppo"):
-        ap.error("--mask-actions is for the hex action spaces with --algo dqn or ddqn")
+    if args.mask_actions and behaviors:
+        ap.error("--mask-actions is for the hex action spaces")
+    if args.shuffle_units and (behaviors or args.obs != "gym18_fixed"):
+        ap.error("--shuffle-units needs --obs gym18_fixed")
+    if args.imitate and args.algo == "ppo":
+        ap.error("--imitate: dqn / ddqn only")
     if args.imitate and not args.mask_actions:
         ap.error("--imitate needs --mask-actions (hex action spaces, dqn / ddqn)")
     if args.reward == "blend" and (args.shaping != "none" or args.paper_reward or args.behaviors):
         ap.error("--reward blend: hex envs only, no --shaping / --paper-reward")
     if args.reward == "default" and (args.shaping == "potential" or args.paper_reward):
         ap.error("--reward default: only --shaping coverage can be added (it is added on top of the stock reward)")
+    if args.score_scale != 1.0 and (args.reward == "blend" or args.shaping not in ("none", "coverage") or args.paper_reward):
+        ap.error("--score-scale: with --reward raw or default, alone or with --shaping coverage")
+    if args.n_step > 1 and (args.algo == "ppo" or args.paper_reward or args.shaping != "none"):
+        ap.error("--n-step: dqn / ddqn, without --shaping / --paper-reward")
     if args.live_obs and (not behaviors or args.unit_postures):
         ap.error("--live-obs is for --behaviors without --unit-postures (the other envs already use the live board)")
     space_tag = (f"{'unit' if args.unit_postures else 'beh'}-{'-'.join(behaviors)}{'_live' if args.live_obs else ''}"
@@ -1002,7 +1064,10 @@ def main():
         f"_g{args.gamma:g}" if args.gamma is not None else "") + (
         f"_paper_e{args.paper_eta:g}_gph{args.paper_gamma_ph:g}" if args.paper_reward else "") + (
         "_init" if args.init_model else "") + (
-        f"_guided{args.guided_explore:g}" if args.guided_explore else "")
+        f"_div{args.score_scale:g}" if args.score_scale != 1.0 else "") + (
+        f"_n{args.n_step}" if args.n_step > 1 else "") + (
+        f"_guided{args.guided_explore:g}" if args.guided_explore else "") + (
+        "_shuf" if args.shuffle_units else "")
     paper = (dict(gamma_ph=args.paper_gamma_ph, eta=args.paper_eta, mu_t=args.paper_mu_t, mu_z=args.paper_mu_z)
              if args.paper_reward else None)
     if args.paper_reward and (args.behaviors or args.algo == "ppo" or args.shaping != "none"):
@@ -1012,13 +1077,14 @@ def main():
                     w_capture=args.shape_capture)
                if args.shaping == "potential" else
                dict(coverage=True, gamma=args.gamma if args.gamma is not None else 0.99, eta=args.paper_eta,
+                    score_scale=args.score_scale,
                     mu_t=args.paper_mu_t, mu_z=args.paper_mu_z)
                if args.shaping == "coverage" else
                dict(together=True, gamma=args.gamma if args.gamma is not None else 0.99, k=args.together_k)
                if args.shaping == "together" else
                dict(cityvalue=True) if args.shaping == "cityvalue" else None)
     arch_tag = (f"tf{args.tf_dim}x{args.tf_layers}" if args.arch == "transformer"
-                else f"c{args.conv_channels}x{args.conv_layers}")
+                else f"c{args.conv_channels}x{args.conv_layers}" + ("ln" if args.layer_norm else ""))
     run_name = args.run_name or (f"{args.algo}_{args.steps // 1000}k{buf_tag}_{space_tag}"
                                  f"_{arch_tag}{ws_tag}{shape_tag}_s{args.seed}")
     out_dir = args.out_root / (args.scenario + ("-red" if args.role == "red" else "")) / run_name
@@ -1038,14 +1104,15 @@ def main():
                         str(out_dir / "monitor" / f"env{k}"), behaviors, args.role, shaping, args.idle_penalty,
                         args.unit_postures, args.mask_actions, args.paper_reward, paper, opp_model,
                         default_reward=args.reward == "default", live_obs=args.live_obs,
-                        blend_ramp=args.blend_ramp // args.n_envs if args.reward == "blend" else 0)
+                        blend_ramp=args.blend_ramp // args.n_envs if args.reward == "blend" else 0,
+                        score_scale=args.score_scale, shuffle_units=args.shuffle_units)
                for k in range(args.n_envs)]
     train_env = SubprocVecEnv(env_fns)
     eval_env = DummyVecEnv([make_env(args.scenario, args.obs, actions19, args.opponent,
                                      args.seed * 1000 + 999, str(out_dir / "monitor" / "eval"), behaviors, args.role,
                                      unit_postures=args.unit_postures, mask=args.mask_actions,
                                      turn_info=args.paper_reward, default_reward=args.reward == "default",
-                                     live_obs=args.live_obs)])
+                                     live_obs=args.live_obs, shuffle_units=args.shuffle_units)])
     if args.log_action_mix:
         eval_env.envs[0] = ActionKindCount(eval_env.envs[0])
 
@@ -1057,7 +1124,8 @@ def main():
         policy_kwargs = dict(features_extractor_class=HexCNN, normalize_images=False,
                              features_extractor_kwargs=dict(conv_channels=args.conv_channels,
                                                             conv_layers=args.conv_layers,
-                                                            residual=args.residual))
+                                                            residual=args.residual,
+                                                            layer_norm=args.layer_norm))
     common = dict(policy_kwargs=policy_kwargs, verbose=1, seed=args.seed, device=device,
                   tensorboard_log=str(out_dir / "tb"))
     if args.lr is not None:
@@ -1066,7 +1134,11 @@ def main():
         common["gamma"] = args.gamma
 
     if args.algo == "ppo":
-        model = PPO(ActorCriticCnnPolicy, train_env, n_steps=args.n_steps,
+        if args.layer_norm:
+            policy_kwargs["activation_fn"] = nn.ReLU
+        if args.mask_actions:
+            policy_kwargs["action_mask_n"] = int(train_env.action_space.n)
+        model = PPO(MaskedActorCriticPolicy if args.mask_actions else ActorCriticCnnPolicy, train_env, n_steps=args.n_steps,
                     batch_size=args.batch_size or 256, **common)
     else:
         cls = DoubleDQN if args.algo == "ddqn" else LoggedDQN
@@ -1080,7 +1152,8 @@ def main():
                     exploration_initial_eps=(args.imitate_eps if args.imitate else
                                              args.init_eps if args.init_model else 1.0),
                     exploration_fraction=args.exploration_fraction, exploration_final_eps=args.final_eps,
-                    optimize_memory_usage=not args.no_optimize_memory,
+                    optimize_memory_usage=not args.no_optimize_memory and args.n_step == 1,
+                    n_steps=args.n_step,
                     replay_buffer_kwargs=dict(handle_timeout_termination=False),
                     replay_buffer_class=PhaseDiscountBuffer if args.paper_reward else None, **schedule, **common)
         model.sync_target_after_train = bool(args.wake_steps)

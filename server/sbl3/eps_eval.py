@@ -17,13 +17,16 @@ ap.add_argument("--seed", type=int, default=1000)
 ap.add_argument("--eps", type=float, nargs="*", default=[0.0, 0.05])
 ap.add_argument("--teacher", type=Path, default=None,
                 help="per-unit posture model: play IT through this run's hex menu instead of the run's own model")
+ap.add_argument("--fixed-order", action="store_true", help="units act in the scenario's own order, also for shuffle-trained models")
 args = ap.parse_args()
 root = LAUNCH_DIR / args.root
 cfg = json.loads((root / args.run / "config.json").read_text())
+if args.fixed_order:
+    cfg["shuffle_units"] = False
 sign = -1.0 if cfg.get("role") == "red" else 1.0
 from train_ordan import DoubleDQN
-from stable_baselines3 import DQN
-model = {"dqn": DQN, "ddqn": DoubleDQN}[cfg["algo"]].load(str(root / args.run / f"{args.model}.zip"), device="cpu")
+from stable_baselines3 import DQN, PPO
+model = {"dqn": DQN, "ddqn": DoubleDQN, "ppo": PPO}[cfg["algo"]].load(str(root / args.run / f"{args.model}.zip"), device="cpu")
 env = make_env(cfg)
 teacher = None
 if args.teacher:
@@ -39,7 +42,10 @@ for eps in args.eps:
         obs, _ = env.reset()
         done = False
         while not done:
-            if teacher is None:
+            if cfg["algo"] == "ppo":
+                a = (np.random.choice(np.flatnonzero(obs[-1].flat[:int(cfg["actions"])] > 0.5)) if eps and np.random.rand() < eps
+                     else model.predict(obs, deterministic=True)[0])
+            elif teacher is None:
                 a, _ = model.predict(obs, deterministic=(eps == 0))
             elif eps and np.random.rand() < eps:
                 a = np.random.choice(np.flatnonzero(legal_actions(n_act)[0]))
